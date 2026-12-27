@@ -17,6 +17,12 @@ zabbix_export:
     - macro: '{$EPC3008.INTERVAL}'
       value: 1m
       description: Modem polling interval; controls how often the status page is downloaded.
+    - macro: '{$EPC3008.TRIGGER.WINDOW}'
+      value: 5m
+      description: Time window used by signal threshold triggers; keep it at least two polling intervals long.
+    - macro: '{$EPC3008.NODATA}'
+      value: 10m
+      description: No-data period for the status page download item; adjust it when changing the polling interval.
     - macro: '{$EPC3008.DS.SNR.WARN}'
       value: '33'
       description: Cisco guidance for 256-QAM below -8 dBmV requires SNR above 33 dB.
@@ -50,7 +56,7 @@ zabbix_export:
       type: HTTP_AGENT
       key: cisco.epc3008.html
       delay: '{$EPC3008.INTERVAL}'
-      history: 1d
+      history: '0'
       value_type: TEXT
       url: '{$EPC3008.URL}'
       request_method: GET
@@ -64,25 +70,114 @@ zabbix_export:
       preprocessing:
       - type: JAVASCRIPT
         parameters:
-        - "function clean(s) {\n    return s\n        .replace(/<script[\\s\\S]*?<\\/script>/gi, '')\n        .replace(/<[^>]*>/g,\
-          \ ' ')\n        .replace(/&nbsp;/gi, ' ')\n        .replace(/&amp;/gi, '&')\n        .replace(/\\s+/g, ' ')\n  \
-          \      .trim();\n}\n\nfunction cell(header) {\n    var re = new RegExp(\n        '<td[^>]*headers=[\"\\\\x27]' +\
-          \ header +\n        '[\"\\\\x27][^>]*>([\\\\s\\\\S]*?)</td>',\n        'i'\n    );\n    var m = value.match(re);\n\
-          \    return m ? clean(m[1]) : '';\n}\n\nfunction row(id) {\n    return cell(id);\n}\n\nfunction status(id) {\n \
-          \   var re = new RegExp(\n        '<td[^>]*headers=[\"\\\\x27]' + id +\n        '[\"\\\\x27][^>]*>([\\\\s\\\\S]*?)</td>',\n\
-          \        'i'\n    );\n    var m = value.match(re);\n    if (!m) return 0;\n    if (/msg_st_completed/i.test(m[1]))\
-          \ return 1;\n    if (/msg_st_progress/i.test(m[1])) return 0;\n    return completed(clean(m[1]));\n}\n\nfunction\
-          \ number(s) {\n    var m = s.match(/-?\\d+(?:\\.\\d+)?/);\n    return m ? parseFloat(m[0]) : null;\n}\n\nfunction\
-          \ completed(s) {\n    return /completed|enabled/i.test(s) ? 1 : 0;\n}\n\nvar result = {};\n\nresult.model = row('Model');\n\
-          result.hardware = row('HardwareRevision');\nresult.mac = row('MACAddress');\nresult.firmware = row('CurrentSoftwareRevision');\n\
-          \nresult.downstream_scanning = status('DOCSISDownstreamScanning');\nresult.upstream_ranging = status('DOCSISRanging');\n\
-          result.dhcp = status('DOCSISDHCP');\nresult.tftp = status('DOCSISTFTP');\nresult.registration = status('DOCSISDataRegComplete');\n\
-          result.privacy = status('DOCSISPrivacy');\n\n// The firmware emits status text through JavaScript tokens;\n// the\
-          \ DOCSIS registration state is the reliable operational signal.\nresult.operational = result.registration;\n\nfor\
-          \ (var i = 1; i <= 8; i++) {\n    result['ds_' + i + '_power'] =\n        number(cell('channel_' + i + ' ch_pwr'));\n\
-          \n    result['ds_' + i + '_snr'] =\n        number(cell('channel_' + i + ' ch_snr'));\n}\n\nfor (var j = 1; j <=\
-          \ 4; j++) {\n    result['us_' + j + '_power'] =\n        number(cell('up_channel_' + j + ' up_pwr'));\n}\n\nreturn\
-          \ JSON.stringify(result);\n"
+        - |
+          function clean(s) {
+              return s
+                  .replace(/<script[\s\S]*?<\/script>/gi, '')
+                  .replace(/<[^>]*>/g, ' ')
+                  .replace(/&nbsp;/gi, ' ')
+                  .replace(/&amp;/gi, '&')
+                  .replace(/\s+/g, ' ')
+                  .trim();
+          }
+
+          function cell(header) {
+              var re = new RegExp(
+                  '<td[^>]*headers\\s*=\\s*["\\x27]\\s*' + header +
+                  '\\s*["\\x27][^>]*>([\\s\\S]*?)</td>',
+                  'i'
+              );
+              var m = value.match(re);
+              return m ? clean(m[1]) : '';
+          }
+
+          function row(id) {
+              return cell(id);
+          }
+
+          function status(id) {
+              var re = new RegExp(
+                  '<td[^>]*headers\\s*=\\s*["\\x27]\\s*' + id +
+                  '\\s*["\\x27][^>]*>([\\s\\S]*?)</td>',
+                  'i'
+              );
+              var m = value.match(re);
+              if (!m) return 0;
+              if (/msg_st_completed/i.test(m[1])) return 1;
+              if (/msg_st_progress/i.test(m[1])) return 0;
+              return completed(clean(m[1]));
+          }
+
+          function enabled(id) {
+              var re = new RegExp(
+                  '<td[^>]*headers\\s*=\\s*["\\x27]\\s*' + id +
+                  '\\s*["\\x27][^>]*>([\\s\\S]*?)</td>',
+                  'i'
+              );
+              var m = value.match(re);
+              if (!m) return 0;
+              if (/venabled/i.test(m[1])) return 1;
+              if (/vdisabled/i.test(m[1])) return 0;
+              return /enabled/i.test(clean(m[1])) ? 1 : 0;
+          }
+
+          function number(s) {
+              var m = s.match(/-?\d+(?:\.\d+)?/);
+              return m ? parseFloat(m[0]) : null;
+          }
+
+          function completed(s) {
+              return /completed|enabled/i.test(s) ? 1 : 0;
+          }
+
+          // Refuse login pages or malformed responses instead of storing zeros/null values.
+          if (!/headers\s*=\s*["']MACAddress["']/i.test(value) ||
+              !/headers\s*=\s*["']channel_1 ch_pwr["']/i.test(value)) {
+              throw new Error('EPC3008 status page not recognized');
+          }
+
+          var result = {};
+
+          result.model = row('Model');
+          result.hardware = row('HardwareRevision');
+          result.mac = row('MACAddress');
+          result.firmware = row('CurrentSoftwareRevision');
+
+          result.downstream_scanning = status('DOCSISDownstreamScanning');
+          result.upstream_ranging = status('DOCSISRanging');
+          result.dhcp = status('DOCSISDHCP');
+          result.tftp = status('DOCSISTFTP');
+          result.registration = status('DOCSISDataRegComplete');
+          result.privacy = enabled('DOCSISPrivacy');
+
+          // The firmware emits status text through JavaScript tokens;
+          // the DOCSIS registration state is the reliable operational signal.
+          result.operational = result.registration;
+
+          for (var i = 1; i <= 8; i++) {
+              result['ds_' + i + '_power'] =
+                  number(cell('channel_' + i + ' ch_pwr'));
+
+              result['ds_' + i + '_snr'] =
+                  number(cell('channel_' + i + ' ch_snr'));
+          }
+
+          for (var j = 1; j <= 4; j++) {
+              result['us_' + j + '_power'] =
+                  number(cell('up_channel_' + j + ' up_pwr'));
+          }
+
+          return JSON.stringify(result);
+      triggers:
+      - uuid: b57b3f0016d24ad683ea9ca144dae8d2
+        expression: nodata(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.html,{$EPC3008.NODATA})=1
+        name: 'Cisco EPC3008: Status page is not available'
+        priority: HIGH
+        description: No status page update has been received within {$EPC3008.NODATA}. The modem may be unreachable or returned an invalid page.
+        tags:
+        - tag: component
+          value: availability
+
     - uuid: bb25ec2b5ef442f6a3b6824122296dac
       name: 'Cisco EPC3008: Operational status'
       type: DEPENDENT
@@ -94,6 +189,15 @@ zabbix_export:
       - type: JSONPATH
         parameters:
         - $.operational
+      triggers:
+      - uuid: 57893a23c5f541ac931b212b0d462e21
+        expression: last(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.operational)=0
+        name: 'Cisco EPC3008: Modem is not operational'
+        priority: HIGH
+        description: The modem has not completed DOCSIS registration (operational status is 0).
+        tags:
+        - tag: component
+          value: status
     - uuid: 54785e691d344c969894a27615f5db1a
       name: 'Cisco EPC3008: DOCSIS downstream scanning'
       type: DEPENDENT
@@ -149,6 +253,17 @@ zabbix_export:
       - type: JSONPATH
         parameters:
         - $.registration
+    - uuid: 7ef2034f9da54ee18d7cea24f27d5b88
+      name: 'Cisco EPC3008: DOCSIS privacy'
+      type: DEPENDENT
+      key: cisco.epc3008.docsis.privacy
+      value_type: UNSIGNED
+      master_item:
+        key: cisco.epc3008.html
+      preprocessing:
+      - type: JSONPATH
+        parameters:
+        - $.privacy
     - uuid: a8f5731bc2d64112a1563b4f3cf454d3
       name: 'Downstream channel 1: Power'
       type: DEPENDENT
@@ -163,8 +278,10 @@ zabbix_export:
         - $.ds_1_power
       triggers:
       - uuid: 145d739cca974afba32b59172e5ee1f3
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 1 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -173,8 +290,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: c26f71724fca4510be63718ce8a937e5
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 1 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -195,8 +312,8 @@ zabbix_export:
         - $.ds_1_snr
       triggers:
       - uuid: 72f6da8d1be548338f445d5079e23123
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 1 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -204,8 +321,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 925c3b176cf340a0a62da6f8eb82b5ed
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds1.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 1 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -227,8 +344,10 @@ zabbix_export:
         - $.ds_2_power
       triggers:
       - uuid: fab5774ef8594c82a1166120b7b0e2cd
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 2 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -237,8 +356,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: af16c148294547979f2b45362878e783
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 2 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -259,8 +378,8 @@ zabbix_export:
         - $.ds_2_snr
       triggers:
       - uuid: 944ad4c25ccc416aa121b6f603ea3b58
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 2 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -268,8 +387,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 380680ebf39340f79646f39c4a1f33f1
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds2.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 2 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -291,8 +410,10 @@ zabbix_export:
         - $.ds_3_power
       triggers:
       - uuid: 184b39f131b44ba98dde13488788e359
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 3 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -301,8 +422,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: cc3a50597dda4d899e58115550cb8f68
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 3 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -323,8 +444,8 @@ zabbix_export:
         - $.ds_3_snr
       triggers:
       - uuid: 70b1e3a92fc541cdb5ac95dee5f50284
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 3 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -332,8 +453,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 70193e72929d49a785694860ea924639
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds3.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 3 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -355,8 +476,10 @@ zabbix_export:
         - $.ds_4_power
       triggers:
       - uuid: 9319e3f1a8864d209817bd5327c4e3b0
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 4 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -365,8 +488,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 46d40e778eeb4751b903c117561acfaf
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 4 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -387,8 +510,8 @@ zabbix_export:
         - $.ds_4_snr
       triggers:
       - uuid: adf0c49b7df644978439ac65c4189632
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 4 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -396,8 +519,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 238c9bda961140ad9ed1e8eb35ce9053
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds4.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 4 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -419,8 +542,10 @@ zabbix_export:
         - $.ds_5_power
       triggers:
       - uuid: 24cfca2d111b48bdbb5bfdd9115e41ce
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 5 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -429,8 +554,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: df5923d41e0140bb96a2b99192b1c6d4
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 5 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -451,8 +576,8 @@ zabbix_export:
         - $.ds_5_snr
       triggers:
       - uuid: a6404a9471eb426c88802e0e86e933d2
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 5 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -460,8 +585,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 1fdd054e8ac1424ea40bc8813999c8a6
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds5.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 5 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -483,8 +608,10 @@ zabbix_export:
         - $.ds_6_power
       triggers:
       - uuid: 8b216bb9b0e84e9599e9d158a5f8c448
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 6 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -493,8 +620,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: d0df0952ebc641c38826415ed1bf8ca3
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 6 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -515,8 +642,8 @@ zabbix_export:
         - $.ds_6_snr
       triggers:
       - uuid: 026750bcb4cc450e86f6e666f7b8f21b
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 6 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -524,8 +651,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: d7f518943e69406f8db01ce67a81fadd
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds6.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 6 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -547,8 +674,10 @@ zabbix_export:
         - $.ds_7_power
       triggers:
       - uuid: f2c9f4bc33074b438d8ca0f122336f72
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 7 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -557,8 +686,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: e583073afdb74d0eaa90ac7a259b414a
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 7 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -579,8 +708,8 @@ zabbix_export:
         - $.ds_7_snr
       triggers:
       - uuid: cc7047d96b1d4ddc80fbdfbf3089d0c5
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 7 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -588,8 +717,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: 79c9f803604845239615eb3841df8752
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds7.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 7 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -611,8 +740,10 @@ zabbix_export:
         - $.ds_8_power
       triggers:
       - uuid: 1a49cd63a2434920b1c768310c29ee7c
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)<{$EPC3008.DS.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)>{$EPC3008.DS.POWER.MAX}
+        expression: (min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.MIN}
+          or max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.MAX})
+          and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})>={$EPC3008.DS.POWER.CRIT.MIN}
+          and max(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 8 power outside warning range'
         priority: WARNING
         description: 'Zabbix warning threshold: downstream power outside -10 to +10 dBmV. Preferred target is -7 to +7 dBmV;
@@ -621,8 +752,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: c708b3561f8849aba81f92bfce1fda11
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)>{$EPC3008.DS.POWER.CRIT.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.DS.POWER.CRIT.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.CRIT.MAX}
         name: 'Cisco EPC3008: Downstream channel 8 power outside DOCSIS range'
         priority: HIGH
         description: Downstream input power outside -15 to +15 dBmV per Cisco RF guidance https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -643,8 +774,8 @@ zabbix_export:
         - $.ds_8_snr
       triggers:
       - uuid: 4d491794e9544e69baffaab4286e7cc4
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,5m)<={$EPC3008.DS.SNR.CRIT} or (min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,5m)<={$EPC3008.DS.SNR.WARN})
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.CRIT} or (min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.POWER.SNR.LOW} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN})
         name: 'Cisco EPC3008: Downstream channel 8 SNR critically low'
         priority: HIGH
         description: For 256-QAM Cisco guidance requires SNR >30 dB above -8 dBmV and >33 dB from -15 to -8 dBmV https://www.cisco.com/c/dam/en/us/support/docs/broadband-cable/data-over-cable-service-interface-specifications-docsis/12199-initialization-pdf-wallchart.pdf
@@ -652,8 +783,8 @@ zabbix_export:
         - tag: component
           value: signal
       - uuid: d00464b1864b463e88a61b395e6ff635
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,5m)<={$EPC3008.DS.SNR.WARN} and min(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,5m)>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,5m)>{$EPC3008.DS.POWER.SNR.LOW}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,{$EPC3008.TRIGGER.WINDOW})<={$EPC3008.DS.SNR.WARN} and min(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.snr,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.SNR.CRIT} and min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.ds8.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.DS.POWER.SNR.LOW}
         name: 'Cisco EPC3008: Downstream channel 8 SNR low'
         priority: WARNING
         description: SNR below 33 dB warning level. Cisco cites >30 dB as the 256-QAM minimum above -8 dBmV and recommends
@@ -675,8 +806,8 @@ zabbix_export:
         - $.us_1_power
       triggers:
       - uuid: 34a7e157b6e24e0eaa8c0572abe75735
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us1.power,5m)<{$EPC3008.US.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.us1.power,5m)>{$EPC3008.US.POWER.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us1.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.US.POWER.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.us1.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.US.POWER.MAX}
         name: 'Cisco EPC3008: Upstream channel 1 transmit power outside recommended range'
         priority: WARNING
         description: 'Recommended upstream transmit power is 38 to 48 dBmV. Source: NETGEAR guidance https://kb.netgear.com/24311/Power-level-guidelines-for-a-NETGEAR-cable-modem-router'
@@ -697,8 +828,8 @@ zabbix_export:
         - $.us_2_power
       triggers:
       - uuid: 042f2429bfe94b73adb27e3e4f386440
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us2.power,5m)<{$EPC3008.US.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.us2.power,5m)>{$EPC3008.US.POWER.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us2.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.US.POWER.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.us2.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.US.POWER.MAX}
         name: 'Cisco EPC3008: Upstream channel 2 transmit power outside recommended range'
         priority: WARNING
         description: 'Recommended upstream transmit power is 38 to 48 dBmV. Source: NETGEAR guidance https://kb.netgear.com/24311/Power-level-guidelines-for-a-NETGEAR-cable-modem-router'
@@ -719,8 +850,8 @@ zabbix_export:
         - $.us_3_power
       triggers:
       - uuid: 8928115e5d6b488fbdd746334d4f1251
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us3.power,5m)<{$EPC3008.US.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.us3.power,5m)>{$EPC3008.US.POWER.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us3.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.US.POWER.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.us3.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.US.POWER.MAX}
         name: 'Cisco EPC3008: Upstream channel 3 transmit power outside recommended range'
         priority: WARNING
         description: 'Recommended upstream transmit power is 38 to 48 dBmV. Source: NETGEAR guidance https://kb.netgear.com/24311/Power-level-guidelines-for-a-NETGEAR-cable-modem-router'
@@ -741,8 +872,8 @@ zabbix_export:
         - $.us_4_power
       triggers:
       - uuid: 7b8f3def4c0a44caabaf2d22ba32dc1b
-        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us4.power,5m)<{$EPC3008.US.POWER.MIN} or max(/Template
-          Cisco EPC3008 DOCSIS/cisco.epc3008.us4.power,5m)>{$EPC3008.US.POWER.MAX}
+        expression: min(/Template Cisco EPC3008 DOCSIS/cisco.epc3008.us4.power,{$EPC3008.TRIGGER.WINDOW})<{$EPC3008.US.POWER.MIN} or max(/Template
+          Cisco EPC3008 DOCSIS/cisco.epc3008.us4.power,{$EPC3008.TRIGGER.WINDOW})>{$EPC3008.US.POWER.MAX}
         name: 'Cisco EPC3008: Upstream channel 4 transmit power outside recommended range'
         priority: WARNING
         description: 'Recommended upstream transmit power is 38 to 48 dBmV. Source: NETGEAR guidance https://kb.netgear.com/24311/Power-level-guidelines-for-a-NETGEAR-cable-modem-router'
@@ -753,12 +884,12 @@ zabbix_export:
       name: DS power warning low limit
       type: CALCULATED
       key: cisco.epc3008.threshold.ds.power.low
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dBmV
-      params: '-10'
+      params: '{$EPC3008.DS.POWER.MIN}'
       tags:
       - tag: component
         value: signal-threshold
@@ -766,12 +897,12 @@ zabbix_export:
       name: DS power warning high limit
       type: CALCULATED
       key: cisco.epc3008.threshold.ds.power.high
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dBmV
-      params: '10'
+      params: '{$EPC3008.DS.POWER.MAX}'
       tags:
       - tag: component
         value: signal-threshold
@@ -779,12 +910,12 @@ zabbix_export:
       name: DS SNR critical threshold
       type: CALCULATED
       key: cisco.epc3008.threshold.ds.snr.critical
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dB
-      params: '30'
+      params: '{$EPC3008.DS.SNR.CRIT}'
       tags:
       - tag: component
         value: signal-threshold
@@ -792,12 +923,12 @@ zabbix_export:
       name: DS SNR warning threshold
       type: CALCULATED
       key: cisco.epc3008.threshold.ds.snr.warning
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dB
-      params: '33'
+      params: '{$EPC3008.DS.SNR.WARN}'
       tags:
       - tag: component
         value: signal-threshold
@@ -805,12 +936,12 @@ zabbix_export:
       name: US power low threshold
       type: CALCULATED
       key: cisco.epc3008.threshold.us.power.low
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dBmV
-      params: '38'
+      params: '{$EPC3008.US.POWER.MIN}'
       tags:
       - tag: component
         value: signal-threshold
@@ -818,12 +949,12 @@ zabbix_export:
       name: US power high threshold
       type: CALCULATED
       key: cisco.epc3008.threshold.us.power.high
-      delay: 1m
+      delay: '{$EPC3008.INTERVAL}'
       history: 7d
       trends: 365d
       value_type: FLOAT
       units: dBmV
-      params: '48'
+      params: '{$EPC3008.US.POWER.MAX}'
       tags:
       - tag: component
         value: signal-threshold
